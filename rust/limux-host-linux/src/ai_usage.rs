@@ -48,12 +48,6 @@ pub struct QuotaWindow {
     pub resets_at: Option<String>,
 }
 
-impl QuotaWindow {
-    pub fn remaining_percent(&self) -> f64 {
-        (100.0 - self.used_percent).clamp(0.0, 100.0)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuotaSnapshot {
     pub five_hour: Option<QuotaWindow>,
@@ -101,15 +95,22 @@ impl AiToolUsage {
     }
 
     pub fn format_badge(&self) -> String {
+        self.format_badge_at(now_epoch_secs())
+    }
+
+    fn format_badge_at(&self, now: i64) -> String {
         let name = self.short_agent_name();
+        let part = |label: &str, w: &QuotaWindow| {
+            let mut text = format!("{label} {:.0}%", w.used_percent.clamp(0.0, 100.0));
+            if let Some(left) = w.time_left_at(now) {
+                text.push_str(&format!(" ({left})"));
+            }
+            text
+        };
         match (&self.five_hour, &self.seven_day) {
-            (Some(fh), Some(sd)) => format!(
-                "{name} · 5h {:.0}% · 7d {:.0}%",
-                fh.used_percent.clamp(0.0, 100.0),
-                sd.used_percent.clamp(0.0, 100.0)
-            ),
-            (Some(fh), None) => format!("{name} · 5h {:.0}%", fh.used_percent.clamp(0.0, 100.0)),
-            (None, Some(sd)) => format!("{name} · 7d {:.0}%", sd.used_percent.clamp(0.0, 100.0)),
+            (Some(fh), Some(sd)) => format!("{name} · {} · {}", part("5h", fh), part("7d", sd)),
+            (Some(fh), None) => format!("{name} · {}", part("5h", fh)),
+            (None, Some(sd)) => format!("{name} · {}", part("7d", sd)),
             (None, None) => {
                 let tok = self.session_total_tokens();
                 match (tok > 0, self.session_cost_usd) {
@@ -126,60 +127,127 @@ impl AiToolUsage {
     }
 
     pub fn format_tooltip(&self) -> String {
+        self.format_tooltip_at(now_epoch_secs())
+    }
+
+    fn format_tooltip_at(&self, now: i64) -> String {
         let tool_name = match self.agent {
             AgentKind::Agy => "Gemini (Antigravity)",
             other => other.label(),
         };
-        let mut lines = vec![format!("Active AI Tool: {tool_name}")];
+        let mut head = tool_name.to_string();
         if let Some(model) = self.model.as_deref().filter(|m| !m.is_empty()) {
-            lines.push(format!("Model: {model}"));
+            head.push_str(&format!(" · {model}"));
         }
-        if let Some(fh) = &self.five_hour {
-            let mut line = format!(
-                "5-hour usage: {:.0}% used ({:.0}% left)",
-                fh.used_percent.clamp(0.0, 100.0),
-                fh.remaining_percent()
-            );
-            if let Some(reset) = fh.resets_at.as_deref().filter(|s| !s.is_empty()) {
-                line.push_str(&format!(" · resets {reset}"));
+        let mut lines = vec![head];
+        let quota_line = |label: &str, w: &QuotaWindow| {
+            let mut line = format!("{label}: {:.0}% used", w.used_percent.clamp(0.0, 100.0));
+            match w.time_left_at(now) {
+                Some(left) => line.push_str(&format!(" · resets in {left}")),
+                None => {
+                    if let Some(reset) = w.resets_at.as_deref().filter(|s| !s.is_empty()) {
+                        line.push_str(&format!(" · resets {reset}"));
+                    }
+                }
             }
-            lines.push(line);
+            line
+        };
+        if let Some(fh) = &self.five_hour {
+            lines.push(quota_line("5h", fh));
         }
         if let Some(sd) = &self.seven_day {
-            let mut line = format!(
-                "Weekly usage: {:.0}% used ({:.0}% left)",
-                sd.used_percent.clamp(0.0, 100.0),
-                sd.remaining_percent()
-            );
-            if let Some(reset) = sd.resets_at.as_deref().filter(|s| !s.is_empty()) {
-                line.push_str(&format!(" · resets {reset}"));
-            }
-            lines.push(line);
+            lines.push(quota_line("7d", sd));
         }
         let session_total = self.session_total_tokens();
-        if session_total > 0 {
-            lines.push(format!(
-                "Session tokens: {} (in {} / out {} / cache {})",
-                format_tokens(session_total),
-                format_tokens(self.session_input_tokens),
-                format_tokens(self.session_output_tokens),
-                format_tokens(self.session_cache_read_tokens),
-            ));
-        }
-        if let Some(cost) = self.session_cost_usd {
-            lines.push(format!("Session cost: ${cost:.4}"));
+        if session_total > 0 || self.session_cost_usd.is_some() {
+            let mut parts = Vec::new();
+            if session_total > 0 {
+                parts.push(format!("{} tok", format_tokens(session_total)));
+            }
+            if let Some(cost) = self.session_cost_usd {
+                parts.push(format!("${cost:.2}"));
+            }
+            lines.push(format!("Session: {}", parts.join(" · ")));
         }
         if self.today_total_tokens > 0 || self.today_cost_usd.is_some() {
-            let mut today_parts = Vec::new();
+            let mut parts = Vec::new();
             if self.today_total_tokens > 0 {
-                today_parts.push(format!("{} tok", format_tokens(self.today_total_tokens)));
+                parts.push(format!("{} tok", format_tokens(self.today_total_tokens)));
             }
             if let Some(cost) = self.today_cost_usd {
-                today_parts.push(format!("${cost:.2}"));
+                parts.push(format!("${cost:.2}"));
             }
-            lines.push(format!("Last 24h: {}", today_parts.join(" · ")));
+            lines.push(format!("24h: {}", parts.join(" · ")));
         }
         lines.join("\n")
+    }
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Parse `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` into Unix seconds.
+fn parse_iso8601_epoch(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let (date, rest) = t.split_once(['T', ' '])?;
+    let mut d = date.split('-');
+    let (y, m, day): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
+    let (time, offset_secs) = if let Some(p) = rest.strip_suffix('Z') {
+        (p, 0)
+    } else if let Some(i) = rest.rfind(['+', '-']).filter(|&i| i > 0) {
+        let (p, off) = rest.split_at(i);
+        let sign = if off.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = off[1..].split_once(':').unwrap_or((&off[1..], "0"));
+        (
+            p,
+            sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60),
+        )
+    } else {
+        (rest, 0)
+    };
+    let mut tp = time.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let sec: i64 = tp
+        .next()
+        .and_then(|v| v.split('.').next()?.parse().ok())
+        .unwrap_or(0);
+    // days from civil (Howard Hinnant)
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset_secs)
+}
+
+fn format_duration_short(secs: i64) -> String {
+    let secs = secs.max(0);
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{}m", m.max(1))
+    }
+}
+
+impl QuotaWindow {
+    /// Time until the window resets, e.g. `2h 10m`; `None` when the reset
+    /// time is missing or not an ISO-8601 timestamp.
+    fn time_left_at(&self, now: i64) -> Option<String> {
+        let reset = parse_iso8601_epoch(self.resets_at.as_deref()?)?;
+        Some(format_duration_short(reset - now))
     }
 }
 
@@ -208,33 +276,45 @@ pub fn detect_active_agent(
     tab_title: Option<&str>,
     cwd: Option<&str>,
 ) -> Option<ActiveAgentContext> {
-    if let Some(state_dir) = limux_state_dir() {
-        if let Some(found) = detect_active_agent_in_state_dir(&state_dir, surface_id, workspace_id)
-        {
-            return Some(found);
-        }
+    // A hook record for this exact tab wins. Without one, the tab's own title
+    // is better evidence than a record that merely shares the workspace: those
+    // belong to other tabs (e.g. a busy Claude session next to Antigravity).
+    let state_dir = limux_state_dir();
+    if let Some(found) = state_dir
+        .as_deref()
+        .and_then(|dir| detect_active_agent_in_state_dir(dir, surface_id, None))
+    {
+        return Some(found);
     }
 
-    let title = tab_title?.to_ascii_lowercase();
-    let agent = if title.contains("claude") {
-        AgentKind::Claude
-    } else if title.contains("antigravity") || title == "agy" || title.starts_with("agy ") {
-        AgentKind::Agy
-    } else if title.contains("codex") {
-        AgentKind::Codex
-    } else if title.contains("gemini") {
-        AgentKind::Gemini
-    } else if title.contains("opencode") {
-        AgentKind::OpenCode
-    } else {
-        return None;
-    };
+    if let Some(agent) = tab_title.and_then(agent_from_tab_title) {
+        return Some(ActiveAgentContext {
+            agent,
+            session_id: None,
+            cwd: cwd.map(str::to_owned),
+        });
+    }
 
-    Some(ActiveAgentContext {
-        agent,
-        session_id: None,
-        cwd: cwd.map(str::to_owned),
-    })
+    state_dir
+        .as_deref()
+        .and_then(|dir| detect_active_agent_in_state_dir(dir, None, workspace_id))
+}
+
+fn agent_from_tab_title(title: &str) -> Option<AgentKind> {
+    let title = title.to_ascii_lowercase();
+    if title.contains("claude") {
+        Some(AgentKind::Claude)
+    } else if title.contains("antigravity") || title == "agy" || title.starts_with("agy ") {
+        Some(AgentKind::Agy)
+    } else if title.contains("codex") {
+        Some(AgentKind::Codex)
+    } else if title.contains("gemini") {
+        Some(AgentKind::Gemini)
+    } else if title.contains("opencode") {
+        Some(AgentKind::OpenCode)
+    } else {
+        None
+    }
 }
 
 fn limux_state_dir() -> Option<PathBuf> {
@@ -292,6 +372,7 @@ fn detect_active_agent_in_state_dir(
                     ));
                 }
             } else if workspace_id.is_some()
+                && rec_surface.is_none_or(str::is_empty)
                 && rec_workspace == workspace_id
                 && best_workspace
                     .as_ref()
@@ -866,7 +947,7 @@ mod tests {
     use super::{
         detect_active_agent_in_state_dir, format_tokens, parse_agy_transcript_usage,
         parse_agy_usage_output, parse_claude_jsonl_usage, parse_claude_oauth_usage_json,
-        AiToolUsage, QuotaWindow,
+        parse_iso8601_epoch, AiToolUsage, QuotaWindow,
     };
     use limux_control::agent_sessions::AgentKind;
     use std::fs;
@@ -949,11 +1030,20 @@ Claude and GPT models\tWeekly Limit Remaining\t100%\t2026-11-28T22:28:59Z
             today_total_tokens: 120_000,
             today_cost_usd: None,
         };
-        assert_eq!(gemini_quota.format_badge(), "Gemini · 5h 54% · 7d 37%");
-        let tooltip = gemini_quota.format_tooltip();
-        assert!(tooltip.contains("Active AI Tool: Gemini (Antigravity)"));
-        assert!(tooltip.contains("5-hour usage: 54% used (46% left)"));
-        assert!(tooltip.contains("Weekly usage: 37% used (63% left)"));
+        // 2026-11-22T00:30:24Z -> 2h 10m before the 5h reset, 6d 9h before the weekly one.
+        let now = parse_iso8601_epoch("2026-11-22T00:30:24Z").unwrap();
+        assert_eq!(
+            gemini_quota.format_badge_at(now),
+            "Gemini · 5h 54% (2h 10m) · 7d 37% (6d 9h)"
+        );
+        let tooltip = gemini_quota.format_tooltip_at(now);
+        assert!(tooltip.starts_with("Gemini (Antigravity) · gemini-4-neon-medium"));
+        assert!(tooltip.contains("5h: 54% used · resets in 2h 10m"));
+        assert!(tooltip.contains("7d: 37% used · resets in 6d 9h"));
+        assert_eq!(
+            gemini_quota.format_badge_at(now + 99_999),
+            "Gemini · 5h 54% (1m) · 7d 37% (5d 5h)"
+        );
 
         let claude_fallback = AiToolUsage {
             agent: AgentKind::Claude,
@@ -996,5 +1086,22 @@ Claude and GPT models\tWeekly Limit Remaining\t100%\t2026-11-28T22:28:59Z
         assert_eq!(detected.agent, AgentKind::Agy);
         assert_eq!(detected.session_id.as_deref(), Some("sess-1"));
         assert_eq!(detected.cwd.as_deref(), Some("/tmp/proj"));
+    }
+
+    #[test]
+    fn workspace_fallback_ignores_records_that_belong_to_other_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("claude-hook-sessions.json"),
+            r#"{"version":1,"sessions":{"c1":{"session_id":"c1","workspace_id":"ws-1","surface_id":"2:tab-claude","cwd":"/p","updated_at":900.0}}}"#,
+        )
+        .unwrap();
+
+        assert!(
+            detect_active_agent_in_state_dir(dir.path(), Some("2:tab-agy"), Some("ws-1")).is_none()
+        );
+        let own = detect_active_agent_in_state_dir(dir.path(), Some("2:tab-claude"), Some("ws-1"))
+            .expect("own tab matches");
+        assert_eq!(own.agent, AgentKind::Claude);
     }
 }
