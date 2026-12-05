@@ -98,7 +98,7 @@ fn run_gemini_cli(prompt: &str) -> Option<String> {
 fn run_claude_haiku_cli(prompt: &str) -> Option<String> {
     run_command_with_timeout(
         "claude",
-        &["--bare", "-p", "--model", "haiku", prompt],
+        &["-p", "--model", "haiku", "--no-session-persistence", prompt],
         CLI_TIMEOUT,
     )
 }

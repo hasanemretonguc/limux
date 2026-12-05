@@ -6797,14 +6797,21 @@ fn show_workspace_path_dialog(state: &State) {
     content.append(&buttons);
     dialog.set_child(Some(&content));
 
+    // Selecting a row writes its path into the entry; that must not make the
+    // entry's `changed` handler rebuild the list, or the clicked row is
+    // destroyed mid-click and the selection snaps back to the top item.
+    let syncing_from_list = Rc::new(Cell::new(false));
     {
         let entry_for_select = entry.clone();
+        let syncing = syncing_from_list.clone();
         project_list.connect_row_selected(move |_, row| {
             if let Some(row) = row {
                 let path = row.widget_name();
                 if !path.is_empty() {
+                    syncing.set(true);
                     entry_for_select.set_text(&path);
                     entry_for_select.set_position(-1);
+                    syncing.set(false);
                 }
             }
         });
@@ -6826,13 +6833,23 @@ fn show_workspace_path_dialog(state: &State) {
     }
     {
         let populate_for_filter = populate_list;
+        let syncing = syncing_from_list.clone();
+        let last_query = Rc::new(RefCell::new(String::new()));
         entry.connect_changed(move |entry| {
-            let text = entry.text();
-            if text.contains('/') || text.starts_with('~') {
-                populate_for_filter("");
-            } else {
-                populate_for_filter(&text);
+            if syncing.get() {
+                return;
             }
+            let text = entry.text();
+            let query = if text.contains('/') || text.starts_with('~') {
+                String::new()
+            } else {
+                text.to_string()
+            };
+            if *last_query.borrow() == query {
+                return;
+            }
+            populate_for_filter(&query);
+            *last_query.borrow_mut() = query;
         });
     }
 
