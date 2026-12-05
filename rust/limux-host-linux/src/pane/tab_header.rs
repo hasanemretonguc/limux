@@ -235,10 +235,12 @@ pub(super) fn build_tab_button_from_label(
         });
     }
     {
+        let tab_id = tab_id.to_string();
+        let pane_id = internals.pane_id;
         let drop_indicator = internals.drop_indicator.clone();
         let tab_state = internals.tab_state.clone();
         drag_source.connect_drag_begin(move |source, _drag| {
-            set_tab_dragging(true);
+            set_tab_dragging(Some(TabDragPayload::new(pane_id, &tab_id)));
             if let Some((widget, bounds)) = source.widget().and_then(|widget| {
                 let parent = drop_indicator.parent()?;
                 let bounds = widget.compute_bounds(&parent)?;
@@ -258,7 +260,7 @@ pub(super) fn build_tab_button_from_label(
         let drop_indicator = internals.drop_indicator.clone();
         let content_overlay = internals.content_drop_overlay.clone();
         drag_source.connect_drag_end(move |_, _, _| {
-            set_tab_dragging(false);
+            set_tab_dragging(None);
             drop_indicator.set_visible(false);
             clear_content_drop_zone(&content_overlay);
         });
@@ -379,6 +381,34 @@ pub(super) fn show_tab_context_menu(
         });
     }
 
+    // Move to New Workspace
+    let can_promote =
+        (context.callbacks.can_promote_tab_to_workspace)(context.pane_outer.upcast_ref(), tab_id);
+    let promote_btn = gtk::Button::with_label("Move to New Workspace");
+    promote_btn.add_css_class("flat");
+    if !can_promote {
+        promote_btn.set_sensitive(false);
+        promote_btn.set_tooltip_text(Some("This tab is already the only tab in this workspace"));
+    } else {
+        let tid = tab_id.to_string();
+        let menu_ref = menu.downgrade();
+        let callbacks = context.callbacks.clone();
+        let pane_outer = context.pane_outer.downgrade();
+        promote_btn.connect_clicked(move |_| {
+            if let Some(menu) = menu_ref.upgrade() {
+                menu.popdown();
+            }
+            let tid = tid.clone();
+            let callbacks = callbacks.clone();
+            let pane_outer = pane_outer.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(pane_outer) = pane_outer.upgrade() {
+                    (callbacks.on_promote_tab_to_workspace)(pane_outer.upcast_ref(), &tid);
+                }
+            });
+        });
+    }
+
     // Pin / Unpin
     let is_pinned = context
         .tab_state
@@ -444,6 +474,7 @@ pub(super) fn show_tab_context_menu(
 
     menu_box.append(&unread_btn);
     menu_box.append(&rename_btn);
+    menu_box.append(&promote_btn);
     menu_box.append(&pin_btn);
     menu_box.append(&close_btn);
     menu.set_child(Some(&menu_box));
@@ -592,7 +623,6 @@ pub(super) fn show_rename_dialog(
     parent.insert_child_after(&entry, Some(label));
     crate::window::register_active_inline_rename(&entry);
     tab_state.borrow_mut().active_rename_tab = Some(tab_id.to_string());
-    focus_tab_rename_entry(&entry);
 
     // On activate (Enter) or blur, commit rename.
     let lbl = label.clone();
@@ -617,6 +647,12 @@ pub(super) fn show_rename_dialog(
             if let Some(tab) = state.borrow_mut().find_tab_mut(&tid) {
                 tab.rename(&entry.text());
             }
+            // Removing the focused entry makes GTK focus the tab's close
+            // button, and the next Space or Enter would close the tab.
+            let root = entry
+                .root()
+                .filter(|_| crate::terminal::focus_is_within(entry.upcast_ref()));
+            crate::terminal::unset_focus_within(entry.upcast_ref());
             lbl.set_visible(true);
             if entry.parent().is_some() {
                 parent.remove(entry);
@@ -624,6 +660,15 @@ pub(super) fn show_rename_dialog(
             parent.set_can_target(parent_was_targetable);
             if state.borrow().active_rename_tab.as_deref() == Some(tid.as_str()) {
                 state.borrow_mut().active_rename_tab = None;
+            }
+            if let Some(root) = root {
+                let state = state.clone();
+                glib::idle_add_local_once(move || {
+                    // The click that ended the rename may have taken the focus.
+                    if root.focus().is_none() {
+                        focus_active_tab_content(&state);
+                    }
+                });
             }
             (callbacks.on_state_changed)();
         }
@@ -637,17 +682,25 @@ pub(super) fn show_rename_dialog(
     }
     {
         let do_rename = do_rename.clone();
-        entry.connect_notify_local(Some("has-focus"), move |entry, _| {
-            if entry.has_focus() {
+        // Not `has-focus`: an entry's focus is on the text inside it.
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_leave(move |controller| {
+            let Some(entry) = controller.widget().and_downcast::<gtk::Entry>() else {
                 return;
-            }
+            };
             let do_rename = do_rename.clone();
-            let entry = entry.clone();
             glib::idle_add_local_once(move || {
-                if !entry.has_focus() && entry.parent().is_some() {
+                // No focus at all is a split being rebuilt, which gives it
+                // back, and an inactive window keeps it.
+                let left = entry.root().is_some_and(|root| root.focus().is_some())
+                    && !crate::terminal::focus_is_within(entry.upcast_ref());
+                if left {
                     do_rename(&entry);
                 }
             });
         });
+        entry.add_controller(focus);
     }
+    // After the controller, which only reports a focus it saw arrive.
+    focus_tab_rename_entry(&entry);
 }

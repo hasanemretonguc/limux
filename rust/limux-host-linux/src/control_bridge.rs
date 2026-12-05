@@ -1,8 +1,10 @@
 //! Bridge the limux control socket onto the GTK host state.
 
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +13,10 @@ use gtk::glib;
 use gtk4 as gtk;
 use limux_control::auth::{self, SocketControlMode};
 use limux_control::request_io::{self, read_request_frame};
-use limux_control::socket_path::{bind_listener, resolve_socket_path, SocketMode};
+use limux_control::socket_path::{
+    bind_listener_with_policy, has_explicit_socket_env, remove_owned_socket, resolve_socket_path,
+    BoundSocketListener, SocketBindPolicy, SocketMode,
+};
 use limux_protocol::{parse_v1_command_envelope, V2Request, V2Response};
 use serde_json::{json, Map, Value};
 
@@ -26,6 +31,8 @@ const UNKNOWN_METHOD_CODE: i64 = -32601;
 const INTERNAL_ERROR_CODE: i64 = -32603;
 const NOT_FOUND_CODE: i64 = -32004;
 const CONFLICT_CODE: i64 = -32009;
+
+const REPLY_DEADLINE: Duration = Duration::from_secs(5);
 
 pub(crate) type BridgeResult = Result<Value, BridgeError>;
 
@@ -328,6 +335,48 @@ pub enum ControlCommand {
 }
 
 impl ControlCommand {
+    /// The workspace this request acts on. Group requests take handles only.
+    pub fn workspace_target(&self) -> Option<&WorkspaceTarget> {
+        match self {
+            Self::CreatePane { request, .. } => Some(&request.target),
+            Self::ListPanes { target, .. }
+            | Self::ListPaneSurfaces { target, .. }
+            | Self::SwapPanes { target, .. }
+            | Self::BreakPane { target, .. }
+            | Self::JoinPane { target, .. }
+            | Self::LastPane { target, .. }
+            | Self::ResizePane { target, .. }
+            | Self::ListSurfaces { target, .. }
+            | Self::SurfaceHealth { target, .. }
+            | Self::ReadSurfaceText { target, .. }
+            | Self::ClearSurfaceHistory { target, .. }
+            | Self::SelectWorkspace { target, .. }
+            | Self::RenameWorkspace { target, .. }
+            | Self::SetWorkspaceColor { target, .. }
+            | Self::CloseWorkspace { target, .. }
+            | Self::SendText { target, .. }
+            | Self::SendKey { target, .. }
+            | Self::CreateSurface { target, .. }
+            | Self::CloseSurface { target, .. }
+            | Self::FocusSurface { target, .. }
+            | Self::FocusPane { target, .. }
+            | Self::TabAction { target, .. }
+            | Self::BrowserOpenSplit { target, .. }
+            | Self::BrowserAction { target, .. }
+            | Self::CreateNotification { target, .. } => Some(target),
+            Self::Identify { .. }
+            | Self::ActivateWindow { .. }
+            | Self::SaveSession { .. }
+            | Self::CurrentWorkspace { .. }
+            | Self::ListWorkspaces { .. }
+            | Self::CreateWorkspace { .. }
+            | Self::RelativeWorkspace { .. }
+            | Self::LastWorkspace { .. }
+            | Self::WorkspaceGroup { .. }
+            | Self::GuiHook { .. } => None,
+        }
+    }
+
     pub fn respond(self, result: BridgeResult) {
         match self {
             Self::Identify { reply, .. }
@@ -570,6 +619,26 @@ fn parse_lifecycle_workspace_target(
     parse_optional_workspace_target(params, true)
 }
 
+/// The workspace to change. An empty or null id, such as an unset shell variable,
+/// must not become the active workspace, and neither must a name, which these
+/// requests do not resolve. `workspace.rename` takes its title as `name`.
+fn parse_changed_workspace_target(
+    params: &Map<String, Value>,
+    method: &str,
+) -> Result<WorkspaceTarget, BridgeError> {
+    optional_explicit_handle(params, &["workspace_id", "id"], "workspace:")?;
+    let target = parse_optional_workspace_target(params, false)?;
+    if target == WorkspaceTarget::Active
+        && method != "workspace.rename"
+        && params.contains_key("name")
+    {
+        return Err(BridgeError::invalid_params(format!(
+            "{method} takes workspace_id/id or index, not name"
+        )));
+    }
+    Ok(target)
+}
+
 fn optional_tab_handle(params: &Map<String, Value>) -> Result<Option<String>, BridgeError> {
     let mut selected = None;
     for key in ["surface_id", "tab_id"] {
@@ -656,22 +725,24 @@ fn parse_surface_kind(params: &Map<String, Value>) -> Result<(bool, Option<Strin
 
 fn looks_like_workspace_handle(raw: &str) -> bool {
     let raw = raw.trim();
-    if raw.starts_with("workspace:") {
-        return true;
-    }
-    let value = raw;
-    uuid::Uuid::parse_str(value).is_ok() || value.chars().all(|ch| ch.is_ascii_digit())
+    raw.starts_with("workspace:") || uuid::Uuid::parse_str(raw).is_ok()
 }
 
 fn parse_optional_workspace_target(
     params: &Map<String, Value>,
     allow_name: bool,
 ) -> Result<WorkspaceTarget, BridgeError> {
-    if let Some(handle) = optional_handle(params, &["workspace_id", "id"])? {
-        if allow_name && !looks_like_workspace_handle(&handle) {
-            return Ok(WorkspaceTarget::Name(handle));
-        }
-        return Ok(WorkspaceTarget::Handle(handle));
+    for key in ["workspace_id", "id"] {
+        let Some(handle) = optional_handle(params, &[key])? else {
+            continue;
+        };
+        // A JSON number is an id. Digits in a string are a name.
+        let is_handle = params[key].is_number() || looks_like_workspace_handle(&handle);
+        return Ok(if allow_name && !is_handle {
+            WorkspaceTarget::Name(handle)
+        } else {
+            WorkspaceTarget::Handle(handle)
+        });
     }
     if allow_name {
         if let Some(name) = optional_string(params, &["name"]) {
@@ -827,7 +898,7 @@ fn parse_group_request(
                 Some(Value::Null) => None,
                 Some(_) => Some(required_group(params, method)?),
             };
-            let target = parse_optional_workspace_target(params, false)?;
+            let target = parse_changed_workspace_target(params, method)?;
             Ok(GroupRequest::SetWorkspaceGroup { target, group })
         }
         _ => Err(BridgeError::new(
@@ -998,11 +1069,61 @@ fn parse_required_workspace_target(
     }
 }
 
+/// How far a queued command got, shared by the connection that waits for its
+/// reply and the GTK loop that runs it. A caller that was told the command
+/// timed out may send it again, so a command must not start after that.
+#[derive(Default)]
+struct Delivery(AtomicU8);
+
+impl Delivery {
+    const QUEUED: u8 = 0;
+    const STARTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    /// Claim the command to run it. False once its caller gave up.
+    fn start(&self) -> bool {
+        self.leave_queue(Self::STARTED)
+    }
+
+    /// Give up on the command. False if it already started.
+    fn cancel(&self) -> bool {
+        self.leave_queue(Self::CANCELLED)
+    }
+
+    fn leave_queue(&self, next: u8) -> bool {
+        self.0
+            .compare_exchange(Self::QUEUED, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// Queues a command for the GTK loop, which must claim it before running it.
+type Dispatch<'a> = dyn Fn(ControlCommand, &Arc<Delivery>) + 'a;
+
+fn await_reply(
+    id: Option<Value>,
+    reply: &mpsc::Receiver<BridgeResult>,
+    delivery: &Delivery,
+    deadline: Duration,
+) -> V2Response {
+    match reply.recv_timeout(deadline) {
+        Ok(Ok(result)) => V2Response::success(id, result),
+        Ok(Err(error)) => error_response(id, error),
+        Err(_) if delivery.cancel() => {
+            error_response(id, BridgeError::internal("control command timed out"))
+        }
+        Err(_) => error_response(
+            id,
+            BridgeError::internal("control command timed out; it may still complete"),
+        ),
+    }
+}
+
 fn handle_method(
     id: Option<Value>,
     method: &str,
     params: Value,
-    dispatch: &dyn Fn(ControlCommand),
+    dispatch: &Dispatch<'_>,
 ) -> V2Response {
     let method = limux_protocol::methods::canonical_wire_method_name(method).unwrap_or(method);
     let params = match params_object(&params) {
@@ -1364,7 +1485,7 @@ fn handle_method(
                     BridgeError::invalid_params("workspace.rename requires title/name"),
                 );
             };
-            let target = match parse_optional_workspace_target(params, false) {
+            let target = match parse_changed_workspace_target(params, method) {
                 Ok(target) => target,
                 Err(error) => return error_response(id, error),
             };
@@ -1383,7 +1504,7 @@ fn handle_method(
                 Ok(color) => color,
                 Err(error) => return error_response(id, error),
             };
-            let target = match parse_optional_workspace_target(params, false) {
+            let target = match parse_changed_workspace_target(params, method) {
                 Ok(target) => target,
                 Err(error) => return error_response(id, error),
             };
@@ -1420,7 +1541,7 @@ fn handle_method(
             (ControlCommand::GuiHook { request, reply }, rx)
         }
         "workspace.close" => {
-            let target = match parse_optional_workspace_target(params, false) {
+            let target = match parse_changed_workspace_target(params, method) {
                 Ok(target) => target,
                 Err(error) => return error_response(id, error),
             };
@@ -1709,30 +1830,23 @@ fn handle_method(
 
     let (command, reply_rx) = queued;
 
-    dispatch(command);
-
-    match reply_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(result)) => V2Response::success(id, result),
-        Ok(Err(error)) => error_response(id, error),
-        Err(_) => error_response(id, BridgeError::internal("control command timed out")),
-    }
+    let delivery = Arc::new(Delivery::default());
+    dispatch(command, &delivery);
+    await_reply(id, &reply_rx, &delivery, REPLY_DEADLINE)
 }
 
 fn error_response(id: Option<Value>, error: BridgeError) -> V2Response {
     V2Response::error(id, error.code, error.message, error.data)
 }
 
-fn dispatch_request(input: &str, dispatch: &dyn Fn(ControlCommand)) -> V2Response {
+fn dispatch_request(input: &str, dispatch: &Dispatch<'_>) -> V2Response {
     match parse_request(input) {
         Ok(request) => handle_method(request.id, &request.method, request.params, dispatch),
         Err(error) => error_response(None, error),
     }
 }
 
-fn handle_client(
-    stream: UnixStream,
-    dispatch: &(dyn Fn(ControlCommand) + Send + Sync + 'static),
-) -> io::Result<()> {
+fn handle_client(stream: UnixStream, dispatch: &Dispatch<'_>) -> io::Result<()> {
     stream.set_read_timeout(Some(request_io::CLIENT_IDLE_TIMEOUT))?;
     let reader_stream = stream.try_clone()?;
     reader_stream.set_read_timeout(Some(request_io::CLIENT_IDLE_TIMEOUT))?;
@@ -1806,16 +1920,62 @@ fn command_needs_browser_sandbox(command: &ControlCommand) -> bool {
     )
 }
 
+type CommandDispatcher = Arc<dyn Fn(ControlCommand, &Arc<Delivery>) + Send + Sync>;
+
+/// Running control socket server owned by the GTK host window.
+///
+/// Stopping or dropping the handle wakes the accept loop, closes the listener,
+/// and unlinks the bound socket file if it still matches our inode.
+pub struct ControlServerHandle {
+    socket_path: PathBuf,
+    #[cfg(test)]
+    is_fallback: bool,
+    shutdown: Arc<AtomicBool>,
+    wakeup_tx: Option<UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlServerHandle {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    #[cfg(test)]
+    pub fn is_fallback(&self) -> bool {
+        self.is_fallback
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(mut tx) = self.wakeup_tx.take() {
+            let _ = tx.write_all(&[1]);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ControlServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Start the control socket server in a background thread and dispatch each
 /// command onto the GTK main context.
-pub fn start(dispatch: fn(ControlCommand)) {
+pub fn start(dispatch: fn(ControlCommand)) -> Result<ControlServerHandle, String> {
     let context = glib::MainContext::default();
-    let dispatch = std::sync::Arc::new(move |command: ControlCommand| {
+    let dispatch = Arc::new(move |command: ControlCommand, delivery: &Arc<Delivery>| {
         let needs_browser_sandbox = command_needs_browser_sandbox(&command);
         if needs_browser_sandbox {
             let _ = crate::browser_sandbox::wait_for_availability_blocking();
         }
+        let delivery = delivery.clone();
         context.invoke(move || {
+            if !delivery.start() {
+                return;
+            }
             if needs_browser_sandbox {
                 crate::browser_sandbox::flush_ready_waiters();
             }
@@ -1823,34 +1983,170 @@ pub fn start(dispatch: fn(ControlCommand)) {
         });
     });
 
-    std::thread::Builder::new()
+    let primary_path = resolve_socket_path(None, SocketMode::Runtime);
+    let control_mode = SocketControlMode::from_env_for_server();
+    let allow_fallback = !has_explicit_socket_env()
+        || std::env::var_os("LIMUX_SURFACE_ID").is_some_and(|value| !value.is_empty());
+    let policy =
+        SocketBindPolicy::runtime(control_mode.requires_owner_only_socket(), allow_fallback);
+    start_with_policy(&primary_path, policy, control_mode, dispatch)
+}
+
+/// Keeps the bound listener open until after `remove_owned_socket` runs on drop,
+/// preventing inode recycling and TOCTOU races with restarting instances.
+struct OwnedControlListener {
+    bound: BoundSocketListener,
+}
+
+impl Drop for OwnedControlListener {
+    fn drop(&mut self) {
+        if let Err(error) = remove_owned_socket(&self.bound.path, self.bound.identity) {
+            eprintln!(
+                "limux: failed to remove control socket ({}): {error}",
+                self.bound.path.display()
+            );
+        }
+    }
+}
+
+fn start_with_policy(
+    primary_path: &Path,
+    policy: SocketBindPolicy,
+    control_mode: SocketControlMode,
+    dispatch: CommandDispatcher,
+) -> Result<ControlServerHandle, String> {
+    let owned = OwnedControlListener {
+        bound: bind_listener_with_policy(primary_path, policy).map_err(|error| {
+            let detail = format!(
+                "control socket bind failed ({}): {error}",
+                primary_path.display()
+            );
+            eprintln!("limux: {detail}");
+            detail
+        })?,
+    };
+
+    if let Err(error) = owned.bound.listener.set_nonblocking(true) {
+        let detail = format!(
+            "failed to configure control socket ({}): {error}",
+            owned.bound.path.display()
+        );
+        eprintln!("limux: {detail}");
+        return Err(detail);
+    }
+
+    let (wakeup_rx, wakeup_tx) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            let detail = format!("failed to create control socket wakeup pipe: {error}");
+            eprintln!("limux: {detail}");
+            return Err(detail);
+        }
+    };
+    if let Err(error) = wakeup_rx.set_nonblocking(true) {
+        let detail = format!("failed to configure control socket wakeup pipe: {error}");
+        eprintln!("limux: {detail}");
+        return Err(detail);
+    }
+
+    let socket_path = owned.bound.path.clone();
+    let is_fallback = owned.bound.is_fallback;
+    if is_fallback {
+        eprintln!(
+            "limux: primary control socket ({}) is in use; using instance socket at {}",
+            primary_path.display(),
+            socket_path.display()
+        );
+    } else {
+        eprintln!("limux: control socket at {}", socket_path.display());
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = Arc::clone(&shutdown);
+
+    let thread = std::thread::Builder::new()
         .name("limux-control".into())
         .spawn(move || {
-            let path = resolve_socket_path(None, SocketMode::Runtime);
-            let control_mode = SocketControlMode::from_env();
-            let listener = match bind_listener(
-                &path,
-                SocketMode::Runtime,
-                control_mode.requires_owner_only_socket(),
-            ) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    eprintln!(
-                        "limux: control socket bind failed ({}): {error}",
-                        path.display()
-                    );
-                    return;
+            run_accept_loop(owned, wakeup_rx, thread_shutdown, control_mode, dispatch);
+        })
+        .map_err(|error| {
+            let detail = format!("failed to spawn control server thread: {error}");
+            eprintln!("limux: {detail}");
+            detail
+        })?;
+
+    Ok(ControlServerHandle {
+        socket_path,
+        #[cfg(test)]
+        is_fallback,
+        shutdown,
+        wakeup_tx: Some(wakeup_tx),
+        thread: Some(thread),
+    })
+}
+
+fn run_accept_loop(
+    owned: OwnedControlListener,
+    wakeup_rx: UnixStream,
+    shutdown: Arc<AtomicBool>,
+    control_mode: SocketControlMode,
+    dispatch: CommandDispatcher,
+) {
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let mut fds = [
+        libc::pollfd {
+            fd: owned.bound.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wakeup_rx.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while !shutdown.load(Ordering::Acquire) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` points to a valid array of 2 `pollfd` structs for the duration of `poll`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("limux: control poll error: {error}");
+            break;
+        }
+        if shutdown.load(Ordering::Acquire)
+            || (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            break;
+        }
+        if (fds[0].revents & libc::POLLNVAL) != 0 {
+            eprintln!("limux: control listener fd became invalid; stopping control server");
+            break;
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            let mut fatal_listener_error = false;
+            let mut transient_accept_error = false;
+            loop {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
                 }
-            };
-
-            eprintln!("limux: control socket at {}", path.display());
-            let active_connections = Arc::new(AtomicUsize::new(0));
-
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        let Some(slot) = ConnectionSlot::try_acquire(active_connections.clone()) else {
-                            eprintln!("limux: rejecting control client, too many active connections");
+                match owned.bound.listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            eprintln!("limux: failed to configure control client socket: {error}");
+                            continue;
+                        }
+                        let Some(slot) = ConnectionSlot::try_acquire(active_connections.clone())
+                        else {
+                            eprintln!(
+                                "limux: rejecting control client, too many active connections"
+                            );
                             continue;
                         };
                         let peer = match auth::authorize_peer(&stream, control_mode) {
@@ -1879,19 +2175,72 @@ pub fn start(dispatch: fn(ControlCommand)) {
                             })
                             .ok();
                     }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         eprintln!("limux: control accept error: {error}");
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+                        ) {
+                            fatal_listener_error = true;
+                        } else {
+                            transient_accept_error = true;
+                        }
+                        break;
                     }
                 }
             }
-        })
-        .expect("failed to spawn control server thread");
+            if fatal_listener_error {
+                break;
+            }
+            if (transient_accept_error || (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0)
+                && !shutdown.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    drop(owned);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    fn dispatch_request(input: &str, dispatch: &dyn Fn(ControlCommand)) -> V2Response {
+        super::dispatch_request(input, &|command, _| dispatch(command))
+    }
+
+    fn handle_client(stream: UnixStream, dispatch: &dyn Fn(ControlCommand)) -> io::Result<()> {
+        super::handle_client(stream, &|command, _| dispatch(command))
+    }
+
+    fn timed_out_message(delivery: &Delivery) -> String {
+        let (_reply, reply_rx) = mpsc::channel();
+        let response = await_reply(None, &reply_rx, delivery, Duration::from_millis(1));
+        let error = response.error.expect("no reply was sent");
+        assert_eq!(error.code, INTERNAL_ERROR_CODE);
+        error.message
+    }
+
+    #[test]
+    fn a_command_whose_caller_timed_out_does_not_start_later() {
+        let delivery = Delivery::default();
+        assert_eq!(timed_out_message(&delivery), "control command timed out");
+        assert!(!delivery.start());
+    }
+
+    #[test]
+    fn a_command_that_started_before_the_deadline_is_not_reported_as_cancelled() {
+        let delivery = Delivery::default();
+        assert!(delivery.start());
+        assert_eq!(
+            timed_out_message(&delivery),
+            "control command timed out; it may still complete"
+        );
+    }
 
     #[test]
     fn parses_v2_request_directly() {
@@ -2093,6 +2442,20 @@ mod tests {
             parse_optional_workspace_target(params.as_object().expect("object params"), true)
                 .expect("target should parse");
         assert_eq!(target, WorkspaceTarget::Name("claude".to_string()));
+    }
+
+    #[test]
+    fn workspace_target_treats_digits_in_a_string_as_a_name() {
+        for (value, expected) in [
+            (json!("2024"), WorkspaceTarget::Name("2024".to_string())),
+            (json!(2024), WorkspaceTarget::Handle("2024".to_string())),
+        ] {
+            let params = json!({ "workspace_id": value });
+            let target =
+                parse_optional_workspace_target(params.as_object().expect("object params"), true)
+                    .expect("target should parse");
+            assert_eq!(target, expected);
+        }
     }
 
     #[test]
@@ -2724,6 +3087,54 @@ mod tests {
     }
 
     #[test]
+    fn workspace_changes_reject_unusable_targets_before_dispatch() {
+        for method in [
+            "workspace.close",
+            "workspace.rename",
+            "workspace.set_color",
+            "workspace.set_group",
+        ] {
+            let mut unusable = vec![
+                ("workspace_id", json!(" ")),
+                ("workspace_id", Value::Null),
+                ("workspace_id", json!("workspace:")),
+                ("id", json!(" ")),
+                ("id", Value::Null),
+            ];
+            if method != "workspace.rename" {
+                unusable.push(("name", json!("other")));
+            }
+            for (key, value) in unusable {
+                let mut params = json!({ "title": "t", "color": "blue", "group_id": "g" });
+                params[key] = value;
+                let response = dispatch_request(
+                    &json!({ "method": method, "params": params }).to_string(),
+                    &|command| panic!("unusable target dispatched: {command:?}"),
+                );
+                assert_eq!(
+                    response.error.map(|error| error.code),
+                    Some(INVALID_PARAMS_CODE),
+                    "{method} {params}"
+                );
+            }
+        }
+
+        // The title of a rename is not a target.
+        let response = dispatch_request(
+            r#"{"method":"workspace.rename","params":{"name":"title"}}"#,
+            &|command| match command {
+                ControlCommand::RenameWorkspace {
+                    target: WorkspaceTarget::Active,
+                    title,
+                    reply,
+                } if title == "title" => reply.send(Ok(json!({}))).unwrap(),
+                other => panic!("unexpected command: {other:?}"),
+            },
+        );
+        assert_eq!(response.error, None);
+    }
+
+    #[test]
     fn terminal_routes_preserve_omitted_and_nonempty_explicit_targets() {
         for method in ["surface.send_text", "surface.send_key", "surface.read_text"] {
             for (target, expected) in [
@@ -3183,5 +3594,77 @@ mod tests {
                 reply: tx,
             }
         ));
+    }
+
+    #[test]
+    fn control_server_handle_serves_requests_and_unlinks_socket_on_stop() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let primary_path = temp_dir.path().join("limux.sock");
+        let dispatch: CommandDispatcher = Arc::new(|command, _| {
+            if let ControlCommand::Identify { reply, .. } = command {
+                let _ = reply.send(Ok(json!({ "ok": true })));
+            }
+        });
+        let policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(200),
+            retry_interval: Duration::from_millis(10),
+        };
+
+        let mut server = start_with_policy(
+            &primary_path,
+            policy,
+            SocketControlMode::AllowAll,
+            Arc::clone(&dispatch),
+        )
+        .expect("start primary control server");
+        assert_eq!(server.socket_path(), primary_path.as_path());
+        assert!(!server.is_fallback());
+        assert!(primary_path.exists());
+
+        // Verify a live client gets a response over the bound socket.
+        let mut client = UnixStream::connect(server.socket_path()).expect("connect client");
+        writeln!(
+            client,
+            r#"{{"id":"1","method":"system.identify","params":{{}}}}"#
+        )
+        .expect("write request");
+        client.flush().expect("flush request");
+        let mut reader = io::BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read response");
+        let response: V2Response = serde_json::from_str(&line).expect("parse response");
+        assert!(response.ok, "unexpected error response: {response:?}");
+
+        // While primary is running, a second host falls back to an instance socket.
+        let fallback_policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(30),
+            retry_interval: Duration::from_millis(10),
+        };
+        let mut second = start_with_policy(
+            &primary_path,
+            fallback_policy,
+            SocketControlMode::AllowAll,
+            Arc::clone(&dispatch),
+        )
+        .expect("start fallback control server");
+        assert!(second.is_fallback());
+        assert_ne!(second.socket_path(), primary_path.as_path());
+        let second_path = second.socket_path().to_path_buf();
+        assert!(second_path.exists());
+
+        // Stopping the second server removes only its own socket, never the primary's.
+        second.stop();
+        assert!(!second_path.exists());
+        assert!(primary_path.exists());
+
+        // Stopping the primary server unlinks the primary socket cleanly.
+        server.stop();
+        assert!(!primary_path.exists());
     }
 }
